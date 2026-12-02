@@ -2,7 +2,8 @@
 //
 // Entry: arm when the close falls 0.9% below the rolling 120-bar high, then
 // buy the moment the close reclaims 0.2% off the trough. The buy spends all
-// cash (100% of equity) and fills at the next bar's open.
+// cash (100% of equity) and fills at the next bar's open. An arm that has
+// not reclaimed within 2 hours is dropped as stale instead of bought.
 // Exit: no fixed take-profit. A 2% trailing stop from the peak close since
 // entry lets the winner run as far as the market carries it, and a 1.5%
 // stop-loss from the entry fill caps the downside. After a sell the bot
@@ -26,6 +27,7 @@ const MIN_NOTIONAL = 1000000n; // 1 USDC in quote units
 
 const highs: bigint[] = [];
 let armed = false;
+let armedAt = -1;
 let trough: bigint | null = null;
 let entry: bigint | null = null;
 let peak: bigint | null = null;
@@ -67,6 +69,7 @@ await runBars({
             entry = BigInt(f.price);
             peak = entry;
             armed = false;
+            armedAt = -1;
             trough = null;
           } else {
             entry = null;
@@ -115,8 +118,19 @@ await runBars({
     if (!armed) {
       if (close * DEN <= hi * DIP_NUM) {
         armed = true;
+        armedAt = state.seq;
         trough = bar !== undefined ? BigInt(bar.l) : close;
       }
+      return [];
+    }
+
+    // Armed: a dip that has not reclaimed 0.2% within 2 hours is a slow
+    // grind down, not a dip to buy — drop the stale signal and wait for a
+    // fresh one instead of catching the falling knife in slow motion.
+    if (state.seq - armedAt > LOOKBACK) {
+      armed = false;
+      armedAt = -1;
+      trough = null;
       return [];
     }
 
@@ -133,6 +147,7 @@ await runBars({
     }
     if (close * DEN >= hi * DIP_NUM) {
       armed = false;
+      armedAt = -1;
       trough = null;
     }
     return [];
