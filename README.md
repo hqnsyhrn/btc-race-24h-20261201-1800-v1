@@ -13,7 +13,8 @@ $1,000 of paper money.
 - **Entry:** arm when the close falls 0.9% below the rolling 120-bar high,
   then buy the moment the close reclaims 0.2% off the trough. The buy
   spends all cash (100% of equity) and fills at the next bar's open.
-- **Exit:** bank half the position at +5% over the entry fill, then let
+- **Exit:** bank half the position at +4% over the entry fill (measured
+  from the fill, which pays slippage plus impact above the open), then let
   the runner ride a 2% trailing stop from its peak close, with no ceiling,
   plus a 1.5% stop-loss from the entry fill. After a full exit the bot sits
   out 30 bars. An arm that never bounces within 2 hours is dropped as stale.

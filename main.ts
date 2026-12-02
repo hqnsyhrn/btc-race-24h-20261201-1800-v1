@@ -1,16 +1,21 @@
 // DipRider v2 — full-size dip-buy bot with a scale-out exit.
 //
 // The shape of the paid race bot, pushed harder: buy the whole stack on a
-// small dip the moment it bounces, bank half on a big +5% run, and let the
+// small dip the moment it bounces, bank half on a big +4% run, and let the
 // rest ride a trailing stop with no ceiling. Long only, one position at a
 // time, and every decision is integer math on the bars and fills the harness
 // sends — no clock, no randomness, no environment, so two runs answer alike.
 //
 // Entry: arm when the close falls 0.9% under the rolling 120-bar high, then
 // buy when the close reclaims 0.2% off the trough. The buy spends all cash.
-// Exit: half the position goes at +5% over the entry fill; the runner rides
+// Exit: half the position goes at +4% over the entry fill; the runner rides
 // a 2% trailing stop from its peak close, and the whole position stops at
 // -1.5% under the entry fill. After a full exit the bot sits out 30 bars.
+//
+// The +4% half target is measured from the entry FILL, not the open: the
+// fill pays slippage plus price impact above the open, so the true cost
+// basis sits ~30 bps above it. A +5% target never fired on the dev window
+// (peak +4.8% over the fill); +4% fires with room to spare.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -19,7 +24,7 @@ const SYMBOL = 'CBBTC';
 const LOOKBACK = 120; // bars behind the rolling high
 const ARM_NUM = 9910n; // arm when close <= 99.10% of the rolling high (0.9% dip)
 const BOUNCE_NUM = 10020n; // buy when close >= 100.20% of the trough (0.2% bounce)
-const HALF_NUM = 10500n; // bank half at +5.00% over the entry fill
+const HALF_NUM = 10400n; // bank half at +4.00% over the entry fill
 const TRAIL_NUM = 9800n; // runner exits at 98.00% of its peak close (2% trail)
 const STOP_NUM = 9850n; // whole position stops at 98.50% of the entry fill (-1.5%)
 const DEN = 10000n;
@@ -94,6 +99,12 @@ class DipRider {
     // Bank half on a big run.
     if (!this.halfBanked && close * DEN >= entry * HALF_NUM) {
       const half = held / 2n;
+      if (state.value(SYMBOL, held - half, close) < MIN_NOTIONAL) {
+        // Selling half would strand a dust runner: bank it all instead.
+        const id = this.nextId();
+        this.pendingExit = id;
+        return [{ side: 'sell', symbol: SYMBOL, qty: held, max_slippage_bps: MAX_SLIP_BPS, client_id: id }];
+      }
       if (state.value(SYMBOL, half, close) >= MIN_NOTIONAL) {
         const id = this.nextId();
         this.pendingHalf = id;
