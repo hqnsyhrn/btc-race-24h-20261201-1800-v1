@@ -1,155 +1,171 @@
-// DipRider: full-size dip-buy bot for the cbBTC 24h race.
+// DipRider v2 — full-size dip-buy bot with a scale-out exit.
 //
-// Entry: arm when the close falls 0.9% below the rolling 120-bar high, then
-// buy the moment the close reclaims 0.2% off the trough. The buy spends all
-// cash (100% of equity) and fills at the next bar's open. An arm that has
-// not reclaimed within 2 hours is dropped as stale instead of bought.
-// Exit: no fixed take-profit. A 2% trailing stop from the peak close since
-// entry lets the winner run as far as the market carries it, and a 1.5%
-// stop-loss from the entry fill caps the downside. After a sell the bot
-// sits out 30 bars before it may buy again.
-// Long only, one position, no clock, no randomness, no environment — every
-// decision is integer math on the bars and fills the harness sends.
+// The shape of the paid race bot, pushed harder: buy the whole stack on a
+// small dip the moment it bounces, bank half on a big +5% run, and let the
+// rest ride a trailing stop with no ceiling. Long only, one position at a
+// time, and every decision is integer math on the bars and fills the harness
+// sends — no clock, no randomness, no environment, so two runs answer alike.
+//
+// Entry: arm when the close falls 0.9% under the rolling 120-bar high, then
+// buy when the close reclaims 0.2% off the trough. The buy spends all cash.
+// Exit: half the position goes at +5% over the entry fill; the runner rides
+// a 2% trailing stop from its peak close, and the whole position stops at
+// -1.5% under the entry fill. After a full exit the bot sits out 30 bars.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const LOOKBACK = 120;
-const DIP_NUM = 9910n; // arm at 99.10% of the rolling high (0.9% dip)
-const RECLAIM_NUM = 10020n; // buy at 100.20% of the trough (0.2% reclaim)
-const TRAIL_NUM = 9800n; // exit at 98.00% of the peak close (2% trailing)
-const STOP_NUM = 9850n; // exit at 98.50% of the entry fill (1.5% stop)
+const LOOKBACK = 120; // bars behind the rolling high
+const ARM_NUM = 9910n; // arm when close <= 99.10% of the rolling high (0.9% dip)
+const BOUNCE_NUM = 10020n; // buy when close >= 100.20% of the trough (0.2% bounce)
+const HALF_NUM = 10500n; // bank half at +5.00% over the entry fill
+const TRAIL_NUM = 9800n; // runner exits at 98.00% of its peak close (2% trail)
+const STOP_NUM = 9850n; // whole position stops at 98.50% of the entry fill (-1.5%)
 const DEN = 10000n;
-const COOLDOWN_BARS = 30;
-const MAX_SLIPPAGE_BPS = 150;
-const MIN_NOTIONAL = 1000000n; // 1 USDC in quote units
+const COOLDOWN_BARS = 30; // bars to sit out after a full exit
+const STALE_BARS = 120; // drop an arm that never bounces within 2 hours
+const MAX_SLIP_BPS = 150;
+const MIN_NOTIONAL = 1_000_000n; // 1 USDC, in quote units
 
-const highs: bigint[] = [];
-let armed = false;
-let armedAt = -1;
-let trough: bigint | null = null;
-let entry: bigint | null = null;
-let peak: bigint | null = null;
-let coolUntil = -1;
-let pendingId: string | null = null;
-let orderNo = 0;
+class DipRider {
+  private highs: bigint[] = [];
+  private armed = false;
+  private armedSeq = -1;
+  private trough: bigint | null = null;
+  private entryFill: bigint | null = null;
+  private peakClose: bigint | null = null;
+  private halfBanked = false;
+  private coolUntil = -1;
+  private orderNo = 0;
+  private pendingBuy: string | null = null;
+  private pendingHalf: string | null = null;
+  private pendingExit: string | null = null;
 
-function rollingHigh(): bigint | null {
-  let hi: bigint | null = null;
-  for (const h of highs) {
-    if (hi === null || h > hi) hi = h;
+  private nextId(): string {
+    this.orderNo += 1;
+    return `d${this.orderNo}`;
   }
-  return hi;
-}
 
-function nextId(): string {
-  orderNo += 1;
-  return `o${orderNo}`;
-}
-
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // Record this bar's high for the rolling window. Warm-up bars count
-    // too: they exist so the bot can build history before trading opens.
-    for (const b of batch.bars) {
-      if (b.symbol !== SYMBOL) continue;
-      highs.push(BigInt(b.h));
-      if (highs.length > LOOKBACK) highs.shift();
-    }
-
-    // Reconcile the in-flight order against the fills this batch reports.
-    // A fill tells us the entry price of a buy; a rejection leaves the
-    // strategy state untouched so the same decision is retried next bar.
-    if (pendingId !== null) {
-      for (const f of batch.fills) {
-        if (f.client_id !== pendingId) continue;
-        if (f.status === 'filled') {
-          if (f.side === 'buy') {
-            entry = BigInt(f.price);
-            peak = entry;
-            armed = false;
-            armedAt = -1;
-            trough = null;
-          } else {
-            entry = null;
-            peak = null;
-            coolUntil = state.seq + COOLDOWN_BARS;
-          }
-        }
-        pendingId = null;
+  /** Fold in the fills of the orders decided on the previous batch. */
+  private settleFills(state: BarsState, batch: Batch): void {
+    for (const fill of batch.fills) {
+      if (fill.symbol !== SYMBOL) continue;
+      if (fill.status === 'rejected') {
+        if (fill.client_id === this.pendingBuy) this.pendingBuy = null;
+        else if (fill.client_id === this.pendingHalf) this.pendingHalf = null;
+        else if (fill.client_id === this.pendingExit) this.pendingExit = null;
+        continue;
       }
-      if (pendingId !== null) return [];
-    }
-
-    const close = state.close(SYMBOL);
-    if (state.warmingUp || close === null) return [];
-
-    const pos = state.positions.get(SYMBOL);
-    const holding = pos !== undefined && pos.qty > 0n;
-
-    if (holding) {
-      // Defensive anchor: a position with no fill seen (never expected).
-      if (entry === null) {
-        entry = close;
-        peak = close;
+      if (fill.status !== 'filled') continue;
+      if (fill.side === 'buy' && fill.client_id === this.pendingBuy) {
+        this.pendingBuy = null;
+        this.armed = false;
+        this.trough = null;
+        this.entryFill = BigInt(fill.price);
+        this.peakClose = this.entryFill;
+        this.halfBanked = false;
+      } else if (fill.side === 'sell' && fill.client_id === this.pendingHalf) {
+        this.pendingHalf = null;
+        this.halfBanked = true;
+      } else if (fill.side === 'sell' && fill.client_id === this.pendingExit) {
+        this.pendingExit = null;
+        this.entryFill = null;
+        this.peakClose = null;
+        this.halfBanked = false;
+        this.coolUntil = state.seq + COOLDOWN_BARS;
       }
-      if (peak !== null && close > peak) peak = close;
-      const stopPrice = (entry * STOP_NUM) / DEN;
-      const trailPrice = peak !== null ? (peak * TRAIL_NUM) / DEN : null;
-      if (close <= stopPrice || (trailPrice !== null && close <= trailPrice)) {
-        const id = nextId();
-        pendingId = id;
-        return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+    }
+  }
+
+  /** Manage an open position: bank half, stop out, or trail the runner. */
+  private managePosition(state: BarsState, close: bigint, held: bigint): OrderInput[] {
+    if (this.entryFill === null) {
+      // Unreachable in practice: a position only comes from our own buy
+      // fill, which sets the entry. Fall back to the current close so the
+      // stops still have something to work from.
+      this.entryFill = close;
+      this.peakClose = close;
+    }
+    if (this.peakClose === null || close > this.peakClose) this.peakClose = close;
+    if (this.pendingHalf !== null || this.pendingExit !== null) return [];
+    const entry = this.entryFill;
+    const peak = this.peakClose;
+    // Bank half on a big run.
+    if (!this.halfBanked && close * DEN >= entry * HALF_NUM) {
+      const half = held / 2n;
+      if (state.value(SYMBOL, half, close) >= MIN_NOTIONAL) {
+        const id = this.nextId();
+        this.pendingHalf = id;
+        return [{ side: 'sell', symbol: SYMBOL, qty: half, max_slippage_bps: MAX_SLIP_BPS, client_id: id }];
       }
-      return [];
+      // The half would be dust: fall through to the full-exit checks.
     }
-
-    // Flat: no open position, so entry/peak are meaningless.
-    entry = null;
-    peak = null;
-    if (state.seq < coolUntil) return [];
-
-    const hi = rollingHigh();
-    if (hi === null) return [];
-
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-
-    if (!armed) {
-      if (close * DEN <= hi * DIP_NUM) {
-        armed = true;
-        armedAt = state.seq;
-        trough = bar !== undefined ? BigInt(bar.l) : close;
-      }
-      return [];
-    }
-
-    // Armed: a dip that has not reclaimed 0.2% within 2 hours is a slow
-    // grind down, not a dip to buy — drop the stale signal and wait for a
-    // fresh one instead of catching the falling knife in slow motion.
-    if (state.seq - armedAt > LOOKBACK) {
-      armed = false;
-      armedAt = -1;
-      trough = null;
-      return [];
-    }
-
-    // Armed: track the trough, buy the reclaim, disarm if the dip is gone.
-    if (bar !== undefined) {
-      const low = BigInt(bar.l);
-      if (trough === null || low < trough) trough = low;
-    }
-    if (trough !== null && close * DEN >= trough * RECLAIM_NUM) {
-      if (state.cash < MIN_NOTIONAL) return [];
-      const id = nextId();
-      pendingId = id;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
-    }
-    if (close * DEN >= hi * DIP_NUM) {
-      armed = false;
-      armedAt = -1;
-      trough = null;
+    // Stop-loss, then the runner's trailing stop: both sell everything left.
+    if (close * DEN <= entry * STOP_NUM || close * DEN <= peak * TRAIL_NUM) {
+      const id = this.nextId();
+      this.pendingExit = id;
+      return [{ side: 'sell', symbol: SYMBOL, qty: held, max_slippage_bps: MAX_SLIP_BPS, client_id: id }];
     }
     return [];
+  }
+
+  /** Look for the next dip while flat. */
+  private lookForDip(state: BarsState, bar: { l: string }, close: bigint): OrderInput[] {
+    if (this.pendingBuy !== null) return [];
+    if (state.seq < this.coolUntil) return [];
+    let high: bigint | null = null;
+    for (const h of this.highs) if (high === null || h > high) high = h;
+    if (high === null) return [];
+    const low = BigInt(bar.l);
+    if (!this.armed) {
+      if (close * DEN <= high * ARM_NUM) {
+        this.armed = true;
+        this.armedSeq = state.seq;
+        this.trough = low;
+      }
+      return [];
+    }
+    if (this.trough === null || low < this.trough) this.trough = low;
+    const trough = this.trough;
+    if (state.seq - this.armedSeq > STALE_BARS) {
+      this.armed = false;
+      this.trough = null;
+      return [];
+    }
+    if (close * DEN >= trough * BOUNCE_NUM) {
+      const cash = state.cash;
+      if (cash < MIN_NOTIONAL) return [];
+      const id = this.nextId();
+      this.pendingBuy = id;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: MAX_SLIP_BPS, client_id: id }];
+    }
+    if (close * DEN > high * ARM_NUM) {
+      // The dip has evaporated without a bounce: drop the arm.
+      this.armed = false;
+      this.trough = null;
+    }
+    return [];
+  }
+
+  decide(state: BarsState, batch: Batch): OrderInput[] {
+    this.settleFills(state, batch);
+    if (state.warmingUp) return [];
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    const close = state.close(SYMBOL);
+    if (bar === undefined || close === null) return [];
+    this.highs.push(BigInt(bar.h));
+    if (this.highs.length > LOOKBACK) this.highs.shift();
+    const held = state.positions.get(SYMBOL)?.qty ?? 0n;
+    if (held > 0n) return this.managePosition(state, close, held);
+    return this.lookForDip(state, bar, close);
+  }
+}
+
+const rider = new DipRider();
+
+await runBars({
+  onBatch(state, batch) {
+    return rider.decide(state, batch);
   },
 });
